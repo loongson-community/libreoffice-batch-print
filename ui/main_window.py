@@ -3,6 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import os
+import time
 import random
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
@@ -286,7 +287,7 @@ class MainWindow(QMainWindow):
         for i, path in enumerate(valid_files):
             row_id = start_row + i
             f_type = FileService.get_file_type(path)
-            new_item = FileItem(row_id=row_id, file_path=path, file_name=os.path.basename(path), file_type=f_type, total_pages=0)
+            new_item = FileItem(row_id=row_id, file_path=path, file_name=os.path.basename(path), file_type=f_type, total_pages=0,start_time=time.perf_counter())
             if f_type == FLAT_FILE_TYPES[2]:
                 new_item.params.document_options = PresentationPrintOptions()
             elif f_type == FLAT_FILE_TYPES[3]:
@@ -610,6 +611,8 @@ class MainWindow(QMainWindow):
                 current_file_item.total_pages = page_count
                 # 停止模拟并显示结果
                 self.finish_simulated_progress(r, 2, page_count if page_count > 0 else "Err")
+                elapsed_ms = (time.perf_counter() - current_file_item.start_time) 
+                logger.info(f"[文件加载耗时] {os.path.basename(current_file_item.file_path)}: {elapsed_ms}s")
                 # 更新 Range 输入框
                 range_widget = self.file_table.cellWidget(r, 3)
                 range_edit = range_widget.layout().itemAt(0).widget()

@@ -4,6 +4,7 @@
 
 # DocumentPreviewer.py
 import os
+import time
 import tempfile
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
@@ -130,6 +131,7 @@ class PreviewWorker(QThread):
         try:
             if self._stop_requested:
                 return
+            t1 = time.perf_counter()
             logger.debug(f"开始渲染预览: {os.path.basename(self.file_path)}")
             self.progress.emit(10, "准备中...")
             ext = Path(self.file_path).suffix.lower()
@@ -164,7 +166,7 @@ class PreviewWorker(QThread):
             self.progress.emit(100, "完成")
             logger.info(f"预览渲染完成: {len(results)} 页")
             self.finished.emit(results, self.file_path)
-
+            logger.info(f"[首屏渲染耗时] {os.path.basename(self.file_path)}: {time.perf_counter()-t1}s")
         except Exception as e:
             logger.error(f"预览渲染异常: {e}", exc_info=True)
             if not self._stop_requested:
@@ -674,14 +676,18 @@ class DocumentPreviewer(QWidget):
     def _on_nav_click(self):
         sender = self.sender()
         total = len(self._pixmaps)
+        t1 = time.perf_counter()
         if sender == self.btn_first:
             self.go_to_page(0)
         elif sender == self.btn_prev:
             self.go_to_page(max(0, self._current_index - 1))
+            print(f"[翻页耗时] {os.path.basename(self._current_file)}: {time.perf_counter()-t1}s")
         elif sender == self.btn_next:
             self.go_to_page(min(total - 1, self._current_index + 1))
+            print(f"[翻页耗时] {os.path.basename(self._current_file)}: {time.perf_counter()-t1}s")
         elif sender == self.btn_last:
             self.go_to_page(total - 1)
+            print(f"[翻页耗时] {os.path.basename(self._current_file)}: {time.perf_counter()-t1}s")
 
     def go_to_page(self, index: int):
         if not self._pixmaps or index < 0 or index >= len(self._pixmaps):

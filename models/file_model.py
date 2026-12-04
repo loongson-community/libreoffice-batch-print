@@ -243,6 +243,7 @@ class FileItem:
     page_range: str = ""
     params: PrintParams = field(default_factory=PrintParams)
     status: str = ""
+    start_time: float = 0.0
 
     def get_effective_range(self) -> str:
         if self.page_range:
