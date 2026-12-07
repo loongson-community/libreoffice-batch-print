@@ -4,7 +4,7 @@
 
 import fitz 
 import tempfile
-from typing import Literal, Optional, Tuple, List
+from typing import Tuple, List
 from models.file_model import LayoutDirection,PaperOrientations,BookletDirection
 
 def create_nup_pdf(

@@ -3,7 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from enum import Enum
 from abc import ABC
 
@@ -235,7 +235,7 @@ class PrintParams:
 @dataclass
 class FileItem:
     """文件列表项模型"""
-    row_id: int
+    # row_id: int
     file_path: str
     file_name: str
     file_type: str
@@ -243,8 +243,9 @@ class FileItem:
     page_range: str = ""
     params: PrintParams = field(default_factory=PrintParams)
     status: str = ""
-    start_time: float = 0.0
-
+    # Excel 工作表名列表
+    sheet_names: List[str] = field(default_factory=list)
+    
     def get_effective_range(self) -> str:
         if self.page_range:
             return self.page_range

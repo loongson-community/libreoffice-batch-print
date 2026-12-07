@@ -4,24 +4,20 @@
 
 # settings_dialog.py
 import os
-import math
 import copy
-from enum import Enum
 from typing import List, Optional
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTabWidget, 
-    QWidget, QGroupBox, QFormLayout, QComboBox, QSpinBox, QCheckBox, 
-    QFrame, QMessageBox, QRadioButton, QButtonGroup, QScrollArea, 
-    QGridLayout, QLineEdit, QSizePolicy, QFileDialog,QListView
+    QWidget, QFormLayout, QComboBox, QCheckBox, QFrame, QMessageBox, 
+    QRadioButton, QButtonGroup, QScrollArea, QListView
 )
-from PySide6.QtCore import Qt, Signal, QSize, QRect
-from PySide6.QtGui import QFont, QPainter, QColor, QPen, QBrush, QIntValidator
+from PySide6.QtCore import Signal
 
 from models.file_model import (
-    FileItem, PrintParams, PaperOrientations, DuplexMode, ScalingMode, 
-    NUpPreset, LayoutMode, BookletDirection,LayoutDirection,PresentationContentType,
-    PresentationPrintOptions,ExcelPrintOptions,ExcelScalingType,ExcelScalePreset)
-from config.settings import FLAT_FILE_TYPES, PAPER_SIZES,DEFAULT_PRINTER_ID
+    FileItem, PaperOrientations, DuplexMode, ScalingMode, NUpPreset, 
+    LayoutMode, BookletDirection, LayoutDirection,PresentationContentType,PresentationPrintOptions,
+    ExcelPrintOptions,ExcelScalingType,ExcelScalePreset)
+from config.settings import FLAT_FILE_TYPES, DEFAULT_PRINTER_ID
 from services.uno_connect_service import lo_service
 from utils.paper_utils import PaperSizeHelper,PrinterHelper
 from ui.DocumentPreviewer import DocumentPreviewer 
@@ -35,11 +31,9 @@ logger = get_logger("SettingsDialog")
 class SettingsDialog(QDialog):
     params_updated = Signal(list, object)
     
-    def __init__(self, current_row_id, current_type, all_items: List[FileItem], parent=None):
+    def __init__(self, item:FileItem, all_items: List[FileItem], parent=None):
         super().__init__(parent)
-        logger.debug(f"Open settings dialog: type={current_type}, rowID={current_row_id}")
-        self.current_row_id = current_row_id
-        self.current_type = current_type
+        self.current_item = item
         self.all_items = all_items
         self.setWindowTitle(_("SettingsDialog", "window_title"))
         self.setMinimumSize(1000, 650)
@@ -86,7 +80,7 @@ class SettingsDialog(QDialog):
                 self.tabs.setTabEnabled(i, False)
             
         index_map = {t: i for i, t in enumerate(FLAT_FILE_TYPES)}
-        self.tabs.setCurrentIndex(index_map.get(self.current_type, 0))
+        self.tabs.setCurrentIndex(index_map.get(self.current_item.file_type, 0))
         self.tabs.currentChanged.connect(self.on_tab_changed)
         left_layout.addWidget(self.tabs)
 
@@ -103,6 +97,7 @@ class SettingsDialog(QDialog):
 
         # 预览绘图区 - 使用 DocumentPreviewer
         self.previewer = DocumentPreviewer()
+        self.previewer.current_page_changed.connect(self._on_preview_page_changed)
         right_layout.addWidget(self.previewer, 1)
 
         content_layout.addWidget(left_widget)
@@ -121,7 +116,7 @@ class SettingsDialog(QDialog):
         self.btn_global_apply_single = QPushButton(_("SettingsDialog","btn_apply_single"))
         self.btn_global_apply_single.setObjectName("btnApplySingle")
         self.btn_global_apply_single.setMinimumSize(120, 40)
-        if self.current_row_id == -1:
+        if self.current_item is None:
             self.btn_global_apply_single.setEnabled(False)
             self.btn_global_apply_single.setText(_("SettingsDialog","btn_apply_single_disabled")) 
         else:
@@ -153,16 +148,14 @@ class SettingsDialog(QDialog):
         if count > 0:
             first_item = files_in_type[0]
             if not self._skip_first_tab_change:
-                self.current_row_id = first_item.row_id
+                self.current_item = first_item
             self._skip_first_tab_change = False
-            self.current_type = current_type
-            logger.debug(f"Context updated to: Type={current_type}, RowID={self.current_row_id}, File={first_item.file_path}")
+            logger.debug(f"Context updated to: Type={current_type} File={first_item.file_path}")
         self.btn_global_apply_all.setText(_("SettingsDialog","btn_apply_current_type",type=current_type,count=count)) 
 
         # 更新“应用到当前”按钮状态
-        if self.current_row_id != -1:
-            target_item = next((i for i in self.all_items if i.row_id == self.current_row_id), None)
-            if target_item and target_item.file_type == current_type:
+        if self.current_item is not None:
+            if self.current_item and self.current_item.file_type == current_type:
                 self.btn_global_apply_single.setEnabled(True)
                 self.btn_global_apply_single.setText(_("SettingsDialog","btn_apply_single"))  
             else:
@@ -365,8 +358,8 @@ class SettingsDialog(QDialog):
 
         # 信号连接
         tab_layout_mode.currentChanged.connect(self.on_tab_layout_changed)
-        radio_scaling_actual.toggled.connect(self.update_preview)
-        radio_scaling_fit.toggled.connect(self.update_preview)
+        radio_scaling_actual.clicked.connect(self.update_preview)
+        radio_scaling_fit.clicked.connect(self.update_preview)
         combo_booklet_dir.currentIndexChanged.connect(self.update_preview)
 
 
@@ -492,6 +485,30 @@ class SettingsDialog(QDialog):
         # 将 Excel 容器添加到主表单布局
         form_layout.addRow(excel_container)
 
+    def _on_preview_page_changed(self, index: int):
+        """翻页时同步 Excel 缩放下拉框为「当前页实际生效的缩放模式」。
+        """
+        controls = self.get_current_controls()
+        if not controls or "excel_scaling_mode" not in controls:
+            return
+        if not self.current_item or self.current_item.file_type != "Excel":
+            return
+        effective = self.previewer.get_current_page_scaling_type()
+        if effective is None:
+            return
+        combo_mode = controls["excel_scaling_mode"]
+        if combo_mode.currentData() == effective:
+            return
+        self.set_combo_by_enum(combo_mode, effective, ExcelScalingType)
+        # 同步缩放百分比控件的可见性
+        combo_percent = controls.get("excel_scaling_value")
+        if combo_percent is not None:
+            show = effective in (ExcelScalingType.NORMAL_SIZE,ExcelScalingType.CUSTOM_SCALING)
+            if combo_percent.isVisible() != show:
+                combo_percent.setVisible(show)
+            if combo_percent.currentData() != ExcelScalePreset.PERCENT_100:
+                self.set_combo_by_enum(combo_percent,ExcelScalePreset.PERCENT_100,ExcelScalePreset)
+
     def handle_excel_scale_changed(self,index):
         controls = self.get_current_controls()
         if not controls: return
@@ -499,7 +516,7 @@ class SettingsDialog(QDialog):
         combo_percent = controls["excel_scaling_value"]
         current_mode = combo_mode.currentData()
         should_visible = (current_mode == ExcelScalingType.NORMAL_SIZE) or (current_mode == ExcelScalingType.CUSTOM_SCALING)
-        if combo_percent.isVisible != should_visible:
+        if combo_percent.isVisible() != should_visible:
             combo_percent.setVisible(should_visible)
         if combo_mode.currentData() == ExcelScalingType.NORMAL_SIZE:
             self.set_combo_by_enum(combo_percent,ExcelScalePreset.PERCENT_100,ExcelScalePreset)
@@ -589,23 +606,23 @@ class SettingsDialog(QDialog):
         controls = self.get_current_controls()
         if not controls or "orientation" not in controls:
             return
-        target = next((i for i in self.all_items if i.row_id == self.current_row_id), None)
-        if not target or not hasattr(target, 'params'):return
-        p = target.params
+        if not self.current_item or not hasattr(self.current_item, 'params'):return
+        p = self.current_item.params
         if index == 2:
             controls['orientation'].setEnabled(False)
+            controls['orientation'].blockSignals(True)
             controls['orientation'].setCurrentIndex(2)
+            controls['orientation'].blockSignals(False)
         else:
             controls['orientation'].setEnabled(True)
         self.update_preview()
 
 
     def update_duplex_mode(self,printer_name):
-        if self.current_row_id == -1:return
+        if self.current_item is None:return
             
-        target = next((i for i in self.all_items if i.row_id == self.current_row_id), None)
-        if not target or not hasattr(target, 'params'):return
-        p = target.params
+        if not self.current_item or not hasattr(self.current_item, 'params'):return
+        p = self.current_item.params
         controls = self.get_current_controls()
         if not controls:return
 
@@ -636,11 +653,9 @@ class SettingsDialog(QDialog):
         current_type = FLAT_FILE_TYPES[current_index]
         
         # 优先使用选中文档
-        if self.current_row_id != -1:
-            target_item = next((i for i in self.all_items if i.row_id == self.current_row_id), None)
-            if target_item and target_item.file_type == current_type:
-                if os.path.exists(target_item.file_path):
-                    return target_item.file_path
+        if self.current_item and self.current_item.file_type == current_type:
+            if os.path.exists(self.current_item.file_path):
+                return self.current_item.file_path
         
         # 否则用第一个存在的文件
         files_in_type = self.grouped_data.get(current_type, [])
@@ -657,12 +672,11 @@ class SettingsDialog(QDialog):
 
     def load_current_params(self):
         """加载当前选中文档的参数到UI"""
-        if self.current_row_id == -1: return
+        if self.current_item is None: return
             
-        target = next((i for i in self.all_items if i.row_id == self.current_row_id), None)
-        if not target or not hasattr(target, 'params'): return
+        if not self.current_item or not hasattr(self.current_item, 'params'): return
             
-        p = target.params
+        p = self.current_item.params
         controls = self.get_current_controls()
         if not controls: return
 
@@ -682,7 +696,7 @@ class SettingsDialog(QDialog):
         self.update_duplex_mode(controls["printer"].currentText())
 
         target_tab_index = 0 # 默认为 Scaling
-        if hasattr(p, 'layout_mode') and (target.file_type in ["Word","PDF"]):
+        if hasattr(p, 'layout_mode') and (self.current_item.file_type in ["Word","PDF"]):
             if p.layout_mode == LayoutMode.N_UP:
                 target_tab_index = 1
                 controls["nup_widget"].load_params(p.n_up_layout)
@@ -773,26 +787,8 @@ class SettingsDialog(QDialog):
         logger.debug(f"Update Preview: {os.path.basename(file_path)}")
         # 获取设置参数
         params = self.get_current_params()
-        # 构建预览更新参数
-        new_params = {}
-        new_params['file_path'] = file_path
-        new_params["page_range"] = params.page_range
-        new_params["paper_size"] = params.paper_size
-        new_params["orientation"] = params.orientation
-        new_params["scaling_mode"] = params.scaling_mode
-        new_params["layout_mode"] = params.layout_mode
-        new_params["nup_rows"] = params.n_up_layout.rows
-        new_params["nup_cols"] = params.n_up_layout.cols
-        new_params["nup_dir"] = params.n_up_layout.direction
-        new_params["nup_draw_border"] = params.n_up_layout.draw_border
-        new_params["booklet_direction"] = params.booklet.direction
-        if params.document_options:
-            new_params["doc_options"] = params.document_options
-            if isinstance(params.document_options, ExcelPrintOptions):
-                new_params["layout_mode"] = LayoutMode.N_UP
-                new_params["doc_options"].is_landscape = (params.orientation == PaperOrientations.LANDSCAPE)
-        # 同步预览参数
-        self.previewer.update_preview_params(new_params)
+        # 预览与打印共用同一份 PrintParams，直接透传
+        self.previewer.update_preview_params(file_path, params)
 
     def get_current_params(self):
         controls = self.get_current_controls()
@@ -800,8 +796,7 @@ class SettingsDialog(QDialog):
             return
 
         # 构建参数
-        target = next((i for i in self.all_items if i.row_id == self.current_row_id), None)
-        params = copy.deepcopy(target.params)
+        params = copy.deepcopy(self.current_item.params)
         params.printer = controls["printer"].currentText()
         params.paper_size = controls["paper"].currentText()
 
@@ -812,7 +807,7 @@ class SettingsDialog(QDialog):
             params.orientation = PaperOrientations.AUTO
 
         # 布局与缩放参数
-        if self.current_type in ["Word","PDF"]:
+        if self.current_item.file_type in ["Word","PDF"]:
             current_layout_index = controls["tab_layout"].currentIndex()
             if current_layout_index == 0:
                 params.layout_mode = LayoutMode.PAGE_SCALE
@@ -836,7 +831,7 @@ class SettingsDialog(QDialog):
                 params.layout_mode = LayoutMode.BOOKLET
                 # 小册子方向
                 params.booklet.direction = controls["combo_booklet_dir"].currentData()
-        elif self.current_type == "PPT":
+        elif self.current_item.file_type == "PPT":
             ppt_options = PresentationPrintOptions()
             # 获取当前选择的内容类型
             ppt_options.content_type = controls["ppt_content"].currentData()
@@ -853,7 +848,7 @@ class SettingsDialog(QDialog):
                 params.scaling_mode = ScalingMode.ACTUAL_SIZE
 
             params.document_options = ppt_options
-        elif self.current_type == "Excel":
+        elif self.current_item.file_type == "Excel":
             params.document_options.scaling_type = controls["excel_scaling_mode"].currentData()
             params.document_options.custom_scale_percent = controls["excel_scaling_value"].currentText().replace("%","")
             nup_params = controls["nup_widget"].get_params()
@@ -862,6 +857,10 @@ class SettingsDialog(QDialog):
             params.n_up_layout.cols = nup_params.cols
             params.n_up_layout.draw_border = nup_params.draw_border
             params.n_up_layout.direction = nup_params.direction
+            if params.n_up_layout.preset_value > 1:
+                params.layout_mode = LayoutMode.N_UP
+            else:
+                params.layout_mode = LayoutMode.PAGE_SCALE
 
         # 双面模式
         if controls["radio_long"].isChecked():
@@ -881,21 +880,20 @@ class SettingsDialog(QDialog):
             
         target_type = FLAT_FILE_TYPES[current_index]
         params = self.get_current_params()
-        target_ids = []
+        target_items = []
         confirm_msg = ""
         if scope == 'single':
-            if self.current_row_id == -1:
+            if self.current_item is None:
                 msg = _("SettingsDialog", "message_error_not_selected")
                 CustomMessageBox(QMessageBox.Icon.Warning,_("Common","error"),msg,None,self).exec()
                 return
                 
-            target_item = next((i for i in self.all_items if i.row_id == self.current_row_id), None)
-            if not target_item or target_item.file_type != target_type:
+            if not self.current_item or self.current_item.file_type != target_type:
                 msg = _("SettingsDialog", "message_error_wrong_type",type=target_type)
                 CustomMessageBox(QMessageBox.Icon.Warning,_("Common","error"),msg,None,self).exec()
                 return 
                 
-            target_ids = [self.current_row_id]
+            target_ids = [self.current_item.file_path]
             confirm_msg = _("SettingsDialog","message_confirm_single",type=target_type)
 
         elif scope == 'all':
@@ -905,7 +903,7 @@ class SettingsDialog(QDialog):
                 CustomMessageBox(QMessageBox.Icon.Information,_("Common","info"),msg,None,self).exec()
                 return 
                 
-            target_ids = [item.row_id for item in items]
+            target_ids = [item.file_path for item in items]
             confirm_msg = _("SettingsDialog","message_confirm_all",type=target_type,count=len(target_ids))
             
         # 二次确认
@@ -921,12 +919,12 @@ class SettingsDialog(QDialog):
         if scope == 'all':
             logger.debug(f"Batch update parameters of {target_count} files")
         else:
-            logger.debug(f"Update single file parameters: ID={self.current_row_id}")
+            logger.debug(f"Update single file parameters: ID={self.current_item.file_path}")
 
         # 执行更新
         if self.parent():
-            for rid in target_ids:
-                self.parent().update_file_params(rid, params)
+            for f_path in target_ids:
+                self.parent().update_file_params(f_path, params)
 
         # 成功反馈
         

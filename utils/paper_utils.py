@@ -9,8 +9,8 @@ import fitz
 import magic
 import zipfile
 import subprocess
-from config.settings import PAPER_SIZES,SUPPORTED_EXTENSIONS,ALLOWED_MIMES,FLAT_FILE_TYPES
-from com.sun.star.awt import Size
+from config.settings import PAPER_SIZES,SUPPORTED_EXTENSIONS,ALLOWED_MIMES,FLAT_FILE_TYPES,EXTENSION_TO_MIME_MAP
+from utils.lo_env import UnoSize as Size
 from utils.i18n import _
 from utils.ofd_page_count import get_ofd_page_count
 class PaperSizeHelper:
@@ -158,11 +158,16 @@ class DocumentHelper:
     @staticmethod
     def check_file_type(file_path):
         try:
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext not in EXTENSION_TO_MIME_MAP:
+                return False, _("MainWindow", "file_error_invalid_extension", ext=ext)
             mime = magic.from_file(file_path, mime=True)
-            if mime in ALLOWED_MIMES:
-                return True, mime
-            elif mime == "application/zip" and DocumentHelper.is_valid_ofd(file_path):
+            allowed_mimes = EXTENSION_TO_MIME_MAP[ext]
+
+            if ext == '.ofd' and DocumentHelper.is_valid_ofd(file_path):
                 return True, ALLOWED_MIMES[1]
+            if mime in allowed_mimes and ext !='.ofd':
+                return True, mime
             else:
                 return False, _("MainWindow","file_error_magic_type",mime=mime)
         except Exception as e:

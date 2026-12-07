@@ -5,9 +5,8 @@
 import os
 import time
 from enum import Enum
-from PySide6.QtCore import QObject, Signal, QThread, QMutex, QWaitCondition, QTimer
+from PySide6.QtCore import QObject, Signal, QThread, QTimer
 from services.uno_connect_service import lo_service 
-from services.print_job_monitor import PrintStatus
 from utils.status_type import msg_start_LO, msg_start_LO_error, msg_start_LO_success, msg_wait_LO_ready
 from log.logger import get_logger
 logger = get_logger("TaskManager")

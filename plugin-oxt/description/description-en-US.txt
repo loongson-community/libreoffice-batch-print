@@ -1,1 +1,1 @@
-Batch print multiple documents, supporting PDF and Word formats.
+Batch print multiple office documents and images.

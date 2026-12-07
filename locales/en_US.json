@@ -5,6 +5,7 @@
         "btn_add_folder": "Add Folder",
         "btn_delete_selected": "Delete Selected",
         "list_status_ready": "Ready - Total {count} files",
+        "btn_about":"About",
         "btn_print": "Start Printing",
         "btn_cancel": "Cancel",
         "btn_ok":"OK",
@@ -41,6 +42,7 @@
         "file_validation_summary":"Detected {count} file(s) with invalid format. Filtered out:",
         "file_validation_item":"• {name}\n  Reason: {reason}",
         "file_validation_more":"... and {count} more file(s) filtered.",
+        "file_error_invalid_extension":"Unsupported file extension: {ext}",
         "file_error_magic_type":"Actual type is: {mime}, which is not in the allowed list",
         "file_error_read_failure":"File read error: {error}",
         "filter_all_supported":"All Supported Documents",
@@ -117,6 +119,12 @@
         "converting": "Converting to PDF...",
         "rendering": "Rendering preview...",
         "complete": "Complete"
+    },
+    "AboutDialog": {
+        "window_title":"About",
+        "version_format":"Version:{version}",
+        "copyright_format":"Copyright © {year} libreoffice-batch-print contributors",
+        "app_description":"An open-source batch printing tool based on LibreOffice's document conversion and printing services, supporting multiple document formats such as PDF, Word, Excel, and PPT."
     },
     "PaperOrientation": {
         "auto": "Auto",

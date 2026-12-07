@@ -1,16 +1,20 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-
-from utils.utils import get_port,get_executable_path
+import os
+import tempfile
+from utils.utils import get_port
+from utils.lo_env import find_soffice_executable
 STYLESHEET = """
-    QMainWindow { background-color: #f5f6f8; }
     QWidget { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 13px; color: #333; }
-    QWidget#listContainer { background-color: white; border-radius: 8px; border: 1px solid #e0e0e0;}
+    QWidget#mainWindow{background-color: #f7f7f7;border-bottom-left-radius:8px;border-bottom-right-radius:8px;}
+    QWidget#listContainer { background-color: white; border-radius: 8px;border:none;}
     QWidget#bottomContainer {background-color: transparent;}
-    QLabel#listStatusLabel {max-height:20px;margin-top:18px;color: #666;padding-right:5px;font-size:12px;}
-    QLabel#statusLabel {color:#666;font-size:12px;}
+    QWidget#aboutFooter,QWidget#aboutHeader {background-color:#fafbfc}
+    QLabel#listStatusLabel {max-height:20px;color: #666;font-size:12px;padding-left:2px;}
+    QLabel#statusLabel {color:#666;font-size:11px;}
     QLabel#preview_header{font-size: 13px; color: #34495e;}
+    QLabel#copyrightLabel,QLabel#versionLabel{color: #999; font-size: 12px;}
     QGroupBox { border: 1px solid #e0e0e0; border-radius: 8px; margin-top: 12px; padding-top: 10px; background-color: white; }
     QGroupBox::title { subcontrol-origin: margin; left: 15px; padding: 0 8px; color: #555; }
     QPushButton { background-color: #ffffff; border: 1px solid #ddd; border-radius: 4px;padding:5px 16px;}
@@ -26,6 +30,7 @@ STYLESHEET = """
     QPushButton#btnDel {padding: 4px 10px;border-radius: 6px;border:none;}
     QPushButton#btnDel:hover {background-color: #f0f0f0;}
     QPushButton#btnDel:pressed { background-color: #e0e0e0;}
+    QPushButton#btnAbout{padding:5px;font-size:12px;color:#666;border:none;}
     QPushButton#btnSet {padding: 6px 10px;border-radius: 6px;border:none;}
     QPushButton#btnSet:hover {background-color: #f0f0f0;}
     QPushButton#btnSet:pressed { background-color: #e0e0e0;}
@@ -51,7 +56,7 @@ STYLESHEET = """
     QTableWidget { background-color: white; border: 1px solid #e0e0e0; border-radius: 8px; gridline-color: #f0f0f0; selection-background-color: #e5f3ff; selection-color: #333; }
     QTableWidget::item { padding: 0px; border-bottom: 1px solid #f5f5f5; }
     QHeaderView {background-color:transparent;}
-    QHeaderView::section { background-color: #f7f7f7; padding: 12px; border: none; text-align: center; color:#333;}
+    QHeaderView::section { background-color: #f6f6f5; padding: 12px; border: none; text-align: center; color:#333;}
     QHeaderView::section:first {border-top-left-radius: 8px;}
     QHeaderView::section:last {border-top-right-radius: 8px;}
     QComboBox { border: 1px solid #dcdcdc; border-radius: 4px; padding: 5px 10px; background-color: white; selection-background-color: #0078D4; }
@@ -63,6 +68,7 @@ STYLESHEET = """
     QSpinBox:disabled {background: #f0f0f0; color: #aaa;}
     QSpinBox::up-button, QSpinBox::down-button { border: none; background: transparent; width: 0; }
     QDialog { background-color: #f5f6f8; }
+    QDialog#aboutDialog{background-color:#ffffff;}
     QTabWidget#tab_file_type::pane { border: 1px solid #e0e0e0;border-bottom-left-radius:8px;border-bottom-right-radius:8px;margin-left:1px;border-top-right-radius:8px; background: white; top: -1px; }
     QTabWidget#tab_file_type > QTabBar::tab { background: #e9ecef; color: #555;border:1px solid #e0e0e0;border-bottom:none;padding: 8px 20px; border-top-left-radius: 4px; border-top-right-radius: 4px; margin-right: 2px; font-weight: 600; }
     QTabWidget#tab_file_type > QTabBar::tab:selected { background: white; color: #0078D4;}
@@ -76,6 +82,7 @@ STYLESHEET = """
     QFrame#preview_frame {background-color:#f7f7f7;border-radius: 10px;border: 1px solid #ccc;}
     QFrame#footerFrame {background-color: #f8f9fa; border-top: 1px solid #ddd; padding: 10px;}
     QFrame[frameShape="4"] { color: #dddddd;}
+    QFrame#dividerLine {background-color:#eee;border:none;}
     QScrollBar:vertical {border: none;background: #f0f0f0; width: 6px; margin: 0px 0px 0px 0px; border-radius: 3px; }
     QScrollBar::handle:vertical { background: #d0d0d0; min-height: 20px; border-radius: 3px;}
     QScrollBar::handle:vertical:hover { background: #c0c0c0;}
@@ -84,8 +91,8 @@ STYLESHEET = """
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none;}
     QRadioButton:disabled {color:#ccc;}
     QCheckBox:disabled {color:#ccc}
-    QProgressBar#previewProgress {background-color: lightgray; border: none;height: 14px;text-align: center;border-radius:7px;color:white;}
-    QProgressBar#previewProgress::chunk {background-color: #3366FF;border-radius:7px;}
+    QProgressBar#previewProgress {background-color: #e2e8f0; border: none;height: 4px;border-radius: 2px;}
+    QProgressBar#previewProgress::chunk {background-color: #4f46e5;border-radius: 2px;}
     QProgressBar[objectName^="progress_row_"] {border:none;border-radius: 5px;background-color: #f0f0f0;text-align: center;}
     QProgressBar[objectName^="progress_row_"]::chunk {background-color: #0078D4;border-radius: 5px;}
 """
@@ -99,22 +106,41 @@ SUPPORTED_EXTENSIONS = {
 
 # 分别对应pdf|jpg|png|doc|docx|odt|ofd|odg
 ALLOWED_MIMES = [
-    'application/pdf', 
-    'application/ofd',
-    'image/jpeg',  
-    'image/png',   
-    'application/msword',   
-    'application/vnd.ms-powerpoint',  # PPT (PowerPoint 97-2003)
-    'application/vnd.openxmlformats-officedocument.presentationml.presentation',  # PPTX
-    'application/vnd.oasis.opendocument.graphics',
-    'application/x-wps-office-dps',   # for .dps (WPS Presentation)
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',  
-    'application/vnd.oasis.opendocument.text',
-    'application/vnd.oasis.opendocument.presentation', # odp    
-    'application/vnd.ms-excel',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    'application/vnd.oasis.opendocument.spreadsheet'
+    'application/pdf',   # .pdf
+    'application/ofd',  # .ofd
+    'image/png',    # .png
+    'image/jpeg',   # .jpg
+    'application/vnd.oasis.opendocument.graphics',  # .odg
+    'application/msword',   # .doc
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',  # .docx
+    'application/vnd.oasis.opendocument.text',  # .odt
+    'application/vnd.ms-powerpoint',  # .ppt
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',  # .pptx
+    'application/vnd.oasis.opendocument.presentation', # .odp  
+    'application/x-wps-office-dps',   # .dps
+    'application/vnd.kingsoft.presentation', # .dps  
+    'application/vnd.ms-excel', # .xls
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', # .xlsx
+    'application/vnd.oasis.opendocument.spreadsheet'    # .ods
 ]
+
+EXTENSION_TO_MIME_MAP = {
+    '.pdf': ['application/pdf'],
+    '.ofd': ['application/ofd', 'application/zip'],  # OFD 本质是 ZIP 格式
+    '.jpg': ['image/jpeg'],
+    '.png': ['image/png'],
+    '.odg': ['application/vnd.oasis.opendocument.graphics'],
+    '.doc': ['application/msword'],
+    '.docx': ['application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/msword'],
+    '.odt': ['application/vnd.oasis.opendocument.text'],
+    '.ppt': ['application/vnd.ms-powerpoint'],
+    '.pptx': ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    '.odp': ['application/vnd.oasis.opendocument.presentation'],
+    '.dps': ['application/x-wps-office-dps','application/vnd.kingsoft.presentation','application/wps-office.dps',"application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+    '.xls': ['application/vnd.ms-excel'],
+    '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    '.ods': ['application/vnd.oasis.opendocument.spreadsheet']
+}
 
 # PDF、Word、PPT
 FLAT_FILE_TYPES = ['PDF', 'Word','PPT','Excel']   
@@ -141,15 +167,29 @@ PAPER_SIZES = [
     # {"name": "Executive", "width": 184, "height": 267},
 ]
 
+CACHE_ROOT = os.path.join(tempfile.gettempdir(), "bp_cache")
+
 UNO_CONST = {
     "UNO_PORT":get_port("LBP_UNO_PORT", 8100),
     "IPC_PORT":get_port("LBP_IPC_PORT", 58963),
     "MM_TO_PT":2.83465,
     "HOST":"127.0.0.1",
-    "LO_EXECUTABLE":get_executable_path(),
+    "LO_EXECUTABLE":find_soffice_executable(),
     "PAPER_FORMAT":'com.sun.star.view.PaperFormat',
-    "PAPER_ORIENTATION":'com.sun.star.view.PaperOrientation'
+    "PAPER_ORIENTATION":'com.sun.star.view.PaperOrientation',
+    "PDF_CACHE_DIR":os.path.join(CACHE_ROOT, "pdf"),
+    "META_CACHE_DIR":os.path.join(CACHE_ROOT, "meta"),
+    "SUBSET_FONTS_CACHE_DIR":os.path.join(CACHE_ROOT,"subset-fonts")
 }
+
+# 统一预创建缓存子目录，供各缓存模块直接使用
+for _cache_dir in (
+    UNO_CONST["PDF_CACHE_DIR"],
+    UNO_CONST["META_CACHE_DIR"],
+    UNO_CONST["SUBSET_FONTS_CACHE_DIR"],
+):
+    os.makedirs(_cache_dir, exist_ok=True)
+del _cache_dir
 
 
 

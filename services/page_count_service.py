@@ -3,7 +3,6 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # services/page_count_service.py
-import threading
 from PySide6.QtCore import Signal, QObject
 
 class PageCountWorker(QObject):

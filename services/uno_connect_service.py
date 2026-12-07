@@ -6,45 +6,38 @@ import tempfile
 import subprocess
 import time
 import fitz
-import platform
 import os
 import threading
 import socket
 import json
 import shutil
-import uno
-import math
-import copy
-from lru import LRU
-from com.sun.star.beans import PropertyValue
-from com.sun.star.awt import Size as UnoSize
-from com.sun.star.awt import Point as UnoPoint
+from utils.lo_env import uno, UnoProp
 
-from PySide6.QtCore import QObject, Signal, QMutex, QTimer
-from config.settings import SUPPORTED_EXTENSIONS, DEFAULT_PRINTER_ID, PAPER_SIZES,UNO_CONST
-from models.file_model import PaperOrientations, DuplexMode, ScalingMode, LayoutMode, LayoutDirection,PresentationContentType
+from PySide6.QtCore import QObject, Signal, QMutex
+from config.settings import DEFAULT_PRINTER_ID, UNO_CONST, SUPPORTED_EXTENSIONS
+from models.file_model import (
+    PaperOrientations, DuplexMode, ScalingMode, LayoutMode,
+    PrintParams,
+)
 from utils.paper_utils import PaperSizeHelper,DocumentHelper
 from services.create_nup_pdf import create_nup_pdf, create_booklet_pdf
 from services.excel_layout_engine import ExcelLayoutEngine
+from services.ppt_layout_engine import PPTLayoutEngine
 from services.stats_service import StatsService
 from log.logger import get_logger
 from services.print_job_monitor import PrintStatus
 from services.print_job_monitor import PrintJobMonitor
-from utils.i18n import _
+from utils.cache_utils import _PayloadCache, ppt_metadata_cache
+from services.pdf_rasterizer import PdfRasterizer
 
 
 logger = get_logger("UnoConnectorService")
 
-def pv(name, value):
-    p = PropertyValue()
-    p.Name = name
-    p.Value = value
-    return p
-
 
 class UnoConnectorService(QObject):
     # 信号定义,接收外部文件列表信号
-    files_received = Signal(list) 
+    files_received = Signal(list)
+    DOC_CACHE_MIN_LOAD_TIME = 1.0 
     def __init__(self):
         super().__init__()
         self.local_ctx = None
@@ -60,12 +53,27 @@ class UnoConnectorService(QObject):
         self._ipc_thread = None
         self._printer_cache = []
         self._cache_time = 0
-        self._ = _
 
-        # PDF 转换缓存,最多缓存 100 个文件
-        self._pdf_cache = LRU(100)
-        # 用于保护缓存读写的锁
-        self._cache_lock = threading.RLock()
+        # 缓存原始文件转换后的 raw PDF，供页码获取/预览/打印复用。
+        self._pdf_cache = _PayloadCache(
+            max_size=50,
+            is_alive=lambda p: bool(p) and os.path.exists(p),
+            dispose=self._dispose_pdf_file,
+            name="PDF",
+        )
+
+        # doc 缓存（Excel 专用，max=8）
+        self._doc_cache = _PayloadCache(
+            max_size=8,
+            is_alive=self._is_doc_alive,
+            dispose=self._dispose_doc,
+            name="doc",
+        )
+
+        # UNO 忙时无法立刻释放的 forget 请求，等下次持锁时补做
+        self._pending_forget: set = set()
+
+        self._pdf_rasterizer = PdfRasterizer(logger_=logger)
 
     # ================= 1. 核心连接与启动逻辑 =================
     def connect_or_start(self, timeout=10):
@@ -195,118 +203,64 @@ class UnoConnectorService(QObject):
 
     # ================= 3. 业务逻辑 (页码/打印) =================
 
-    def print_document(self, file_path, params):
+    def print_document(self, file_path, params: PrintParams):
+        """
+        打印流程
+        """
         logger.info(f"开始打印任务: {os.path.basename(file_path)}")
-        doc = None
+        temp_files = []
         target_doc = None
-        temp_file_path = None
-        pdf_temp_path = None
-        pre_process_pdf = None
-        processed_pdf = None
         self.uno_lock.lock()
         try:
-            if not self.desktop:
-                if not self.connect_or_start():
-                    return False, "打印引擎未就绪"
+            if not self.desktop and not self.connect_or_start():
+                return False, "打印引擎未就绪"
 
-            props = self.get_hidden_property()
-            doc,temp_file_path = self._load_document_safely(file_path,tuple(props))
-            doc_type = self._get_document_type(file_path,doc)
-            target_doc = doc
-            user_landscape = (params.orientation == PaperOrientations.LANDSCAPE)
-            if doc_type == "writer":
-                logger.info("🔄 检测到 Word 文档，转换为 PDF 以冻结排版并防止重排...")
-                try:
-                    pdf_temp_path = self.export_doc_to_pdf(doc)
-                    doc.close(True) # 关闭 Word 文档
-                    doc = None
-                    temp_file_path = None # Word 临时文件稍后清理，或者现在清理
-                    
-                    # 加载新生成的 PDF
-                    target_doc, pdf_temp_path = self._load_document_safely(pdf_temp_path, tuple(props))
-                    if not target_doc:
-                        raise Exception("PDF 转换后加载失败")
-                    
-                    doc_type = "draw" 
-                    logger.info("✅ Word 转 PDF 成功，将继续使用 PDF 居中引擎")
-                except Exception as e:
-                    logger.error(f"Word 转 PDF 失败: {e}", exc_info=True)
-                    # 如果转换失败，回退到原始逻辑
-                    target_doc = doc
-                    doc_type = "writer"
-                    if doc is None:
-                         return False, f"Word 转 PDF 失败且无法回退: {e}"
+            ext = os.path.splitext(file_path)[1].lower()
 
-            if doc_type == "draw":
-                # 计算目标纸张尺寸（毫米）
-                paper_info = PaperSizeHelper.get_raw_data_by_display_name(params.paper_size)
-                target_w_mm = float(paper_info['width'])
-                target_h_mm = float(paper_info['height'])
-                # 确定待处理的 PDF 文件路径
-                pdf_to_process = pdf_temp_path if pdf_temp_path and os.path.exists(pdf_temp_path) else temp_file_path
+            # 生成待打印 PDF
+            source_pdf = None
+            processed_pdf = None
+            already_laid_out = False
 
-                if pdf_to_process and not pdf_to_process.lower().endswith('.pdf'):
-                    try:
-                        logger.info(f"检测到非 PDF 文件（{os.path.splitext(pdf_to_process)[1]}），正在转换为 PDF...")
-                        temp_pdf = self.export_doc_to_pdf(target_doc)
-                        pdf_to_process = temp_pdf
-                        pdf_temp_path = temp_pdf   
-                        logger.info(f"图片已成功转换为 PDF: {temp_pdf}")
-                    except Exception as e:
-                        logger.error(f"图片转 PDF 失败: {e}", exc_info=True)
+            if ext in SUPPORTED_EXTENSIONS.get("PPT", []):
+                # PPT：布局引擎内部走 PDF 缓存，原始 PPT 不经 UNO 加载
+                processed_pdf = PPTLayoutEngine(self).generate_layout_pdf(file_path, params)
+                already_laid_out = True
 
-                if pdf_to_process and pdf_to_process.lower().endswith('.pdf'):
-                    if params.layout_mode == LayoutMode.PAGE_SCALE:
-                        need_scale = (params.scaling_mode == ScalingMode.FIT_TO_PRINTABLE)
-                        if need_scale:
-                            processed_pdf = self.scale_pdf_vector(pdf_to_process, target_w_mm, target_h_mm, user_landscape)
-                        else:
-                            # 非缩放模式：根据方向选择旋转或居中
-                            if user_landscape:
-                                processed_pdf = self.rotate_pdf_only(pdf_to_process, target_w_mm, target_h_mm)
-                            else:
-                                processed_pdf = self.center_pdf_only(pdf_to_process, target_w_mm, target_h_mm)
-                    elif params.layout_mode == LayoutMode.N_UP:
-                        pre_process_pdf = self._create_pdf_subset(pdf_to_process,params.page_range)
-                        # 如果用户选择了横向，交换纸张尺寸
-                        if user_landscape:
-                            paper_width, paper_height = target_h_mm, target_w_mm
-                        else:
-                            paper_width,paper_height = target_w_mm,target_h_mm
-                        processed_pdf = create_nup_pdf(pre_process_pdf,rows=params.n_up_layout.rows,cols=params.n_up_layout.cols,
-                            layout_order=params.n_up_layout.direction,paper_size=(paper_width, paper_height),orientation=PaperOrientations.AUTO,
-                            draw_borders=params.n_up_layout.draw_border
-                        )
-                    elif params.layout_mode == LayoutMode.BOOKLET:
-                        pre_process_pdf = self._create_pdf_subset(pdf_to_process,params.page_range)
-                        paper_width = max(target_w_mm,target_h_mm)
-                        paper_height = min(target_w_mm,target_h_mm)
-                        processed_pdf = create_booklet_pdf(pre_process_pdf,paper_size=(paper_width, paper_height),direction=params.booklet.direction)
+            elif ext in SUPPORTED_EXTENSIONS.get("Excel", []):
+                # Excel：引擎内部从 PrintParams 派生 Calc 选项与方向
+                source_pdf = ExcelLayoutEngine(self).generate_layout_pdf(file_path, params)
 
-                    # 关闭原文档，加载处理后的 PDF
-                    if target_doc:
-                        target_doc.close(True)
-                    target_doc, pdf_temp_path = self._load_document_safely(processed_pdf, tuple(props))
-                    doc_type = self._get_document_type(file_path,target_doc)
-                    logger.info(f"✅ 处理后的 PDF: {processed_pdf}")
+            elif ext == ".pdf":
+                source_pdf = file_path
+            else:
+                source_pdf = self.get_or_create_pdf(file_path)
+                if not source_pdf:
+                    return False, "文档转换失败"
             
-            if doc_type == "impress":
-                success, processed_pdf, new_type = self.process_impress_print_mode(target_doc,params)
-                if isinstance(processed_pdf, str):
-                    load_props = tuple([])
-                    target_doc = self.desktop.loadComponentFromURL(uno.systemPathToFileUrl(processed_pdf), "_blank", 0, load_props)
-                    doc_type = new_type
-                else:
-                    raise Exception("未知的文档数据类型")
+            if not already_laid_out:
+                cached_pdf = self.get_cached_pdf(file_path)
+                if source_pdf != file_path and source_pdf != cached_pdf:
+                    temp_files.append(source_pdf)
 
-            if doc_type == "calc":
-                logger.info("检测到电子表格文档，正在设置页面方向...")
-                calc_params = copy.deepcopy(params.document_options)
-                calc_params.is_landscape = user_landscape
-                calc_engine = ExcelLayoutEngine(self)
-                processed_pdf = calc_engine.export_to_pdf(target_doc,calc_params)
-                target_doc, pdf_temp_path = self._load_document_safely(processed_pdf, tuple(props))
-                
+                processed_pdf = self._process_flat_pdf_for_print(
+                    source_pdf, params, temp_files)
+
+            if not processed_pdf or not os.path.exists(processed_pdf):
+                return False, "文档处理失败"
+            # 缓存的 raw PDF 与原始文件不能被当作临时文件清理
+            if processed_pdf != self.get_cached_pdf(file_path) and processed_pdf != file_path:
+                temp_files.append(processed_pdf)
+
+            uno_pdf = self._pdf_rasterizer.rasterize_if_needed(processed_pdf)
+            if uno_pdf != processed_pdf:
+                temp_files.append(uno_pdf)
+
+            # UNO 加载（处理后的 PDF）
+            target_doc = self._load_document_safely(uno_pdf, cache=False)
+            if not target_doc:
+                return False, "打印文档加载失败"
+
             # 设置打印机属性
             print_props = self.build_printer_properties(params)
             try:
@@ -348,7 +302,56 @@ class UnoConnectorService(QObject):
             return False, str(e)
         finally:
             self.uno_lock.unlock()
-            self._cleanup_resources([doc,target_doc],[temp_file_path,pdf_temp_path,pre_process_pdf,processed_pdf])
+            self._dispose_doc(target_doc)
+            self._cleanup_resources(None, temp_files)
+
+    def _process_flat_pdf_for_print(self, pdf_to_process, params: PrintParams,
+                                    temp_files):
+        """
+        对平面 PDF（原生 PDF 或 Word/图片转换结果）做布局处理：
+        缩放/旋转/居中/N-up/小册子。纯 fitz 操作，不涉及 UNO。
+
+        纸张尺寸与方向统一从 :class:`PrintParams` 派生，避免调用方重复计算。
+        """
+        user_landscape = (params.orientation == PaperOrientations.LANDSCAPE)
+        paper_info = PaperSizeHelper.get_raw_data_by_display_name(params.paper_size)
+        target_w_mm = float(paper_info['width'])
+        target_h_mm = float(paper_info['height'])
+
+        processed_pdf = None
+        if params.layout_mode == LayoutMode.PAGE_SCALE:
+            need_scale = (params.scaling_mode == ScalingMode.FIT_TO_PRINTABLE)
+            if need_scale:
+                processed_pdf = self.scale_pdf_vector(pdf_to_process, target_w_mm, target_h_mm, user_landscape)
+            else:
+                # 非缩放模式：根据方向选择旋转或居中
+                if user_landscape:
+                    processed_pdf = self.rotate_pdf_only(pdf_to_process, target_w_mm, target_h_mm)
+                else:
+                    processed_pdf = self.center_pdf_only(pdf_to_process, target_w_mm, target_h_mm)
+        elif params.layout_mode == LayoutMode.N_UP:
+            pre_process_pdf = self._create_pdf_subset(pdf_to_process, params.page_range)
+            # 如果用户选择了横向，交换纸张尺寸
+            if user_landscape:
+                paper_width, paper_height = target_h_mm, target_w_mm
+            else:
+                paper_width, paper_height = target_w_mm, target_h_mm
+            processed_pdf = create_nup_pdf(pre_process_pdf, rows=params.n_up_layout.rows, cols=params.n_up_layout.cols,
+                layout_order=params.n_up_layout.direction, paper_size=(paper_width, paper_height), orientation=params.orientation,
+                draw_borders=params.n_up_layout.draw_border
+            )
+            if pre_process_pdf != pdf_to_process:
+                temp_files.append(pre_process_pdf)
+
+        elif params.layout_mode == LayoutMode.BOOKLET:
+            pre_process_pdf = self._create_pdf_subset(pdf_to_process, params.page_range)
+            paper_width = max(target_w_mm, target_h_mm)
+            paper_height = min(target_w_mm, target_h_mm)
+            processed_pdf = create_booklet_pdf(pre_process_pdf, paper_size=(paper_width, paper_height), direction=params.booklet.direction)
+            if pre_process_pdf != pdf_to_process:
+                temp_files.append(pre_process_pdf)
+
+        return processed_pdf
 
     def _cleanup_resources(self, docs=None, paths=None):
         """统一资源清理"""
@@ -370,95 +373,227 @@ class UnoConnectorService(QObject):
                         logger.error(f"清理临时文件失败: {path}, 错误: {e}")
                         break
 
-    def process_impress_print_mode(self, target_doc, params):
+    def _load_document_safely(self, file_path: str, cache: bool = False):
+        """加载文档。
+
+        Args:
+            file_path: 文件路径
+            cache: 是否放入 doc 缓存。默认 False（推荐）——"用完即关"，
+                   调用方负责在使用后调用 _dispose_doc(doc) 关闭。
+                   只有需要反复访问 doc 的场景（如备注/大纲提取）才传 True，
+                   缓存容量极小且有内存水位保护。
+        Returns:
+            UNO 文档对象，失败返回 None
+        """
         try:
-            # 获取文件路径
-            file_url = target_doc.getURL()
-            file_path = uno.fileUrlToSystemPath(file_url)
-
-            paper_info = PaperSizeHelper.get_raw_data_by_display_name(params.paper_size)
-            paper_w_mm = float(paper_info['width'])
-            paper_h_mm = float(paper_info['height'])
-            is_landscape = (params.orientation == PaperOrientations.LANDSCAPE)
-
-            engine_params = {
-                "paper_size": (paper_w_mm, paper_h_mm),
-                "orientation": params.orientation,
-                "scaling_mode": params.scaling_mode,
-                "doc_options":params.document_options
-            }
-
-            from services.ppt_layout_engine import PPTLayoutEngine
-            engine = PPTLayoutEngine(self)
-            processed_pdf = engine.generate_layout_pdf(file_path, engine_params)
-
-            target_doc.close(True)
-            new_doc, new_temp = self._load_document_safely(processed_pdf, tuple(self.get_hidden_property()))
-            return True, processed_pdf, "draw"
-        except Exception as e:
-            logger.error(f"PPT 布局引擎失败: {e}", exc_info=True)
-            return False, None, None
-
-    # 防止libreoffice和应用同时加载同一个文件造成的文档夹载失败的问题
-    def _load_document_safely(self, file_path: str, load_props=tuple([])):
-        _, ext = os.path.splitext(file_path)
-        temp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-                temp_path = tmp.name
-            shutil.copy2(file_path, temp_path)
-            url = uno.systemPathToFileUrl(temp_path)
-            doc = self.desktop.loadComponentFromURL(url, "_blank", 0, load_props)
-            return doc, temp_path
+            url = uno.systemPathToFileUrl(file_path)
+            load_props = self.get_readonly_property()
+            doc = self.desktop.loadComponentFromURL(url, "_blank", 0, tuple(load_props))
+            if cache and doc is not None:
+                self._doc_cache.put(file_path,doc)
+            return doc
         except Exception as e:
             logger.error(f"加载失败: {e}")
-            if temp_path and os.path.exists(temp_path): os.unlink(temp_path)
-            return None, None
+            return None
+
+    # ================= Doc/PDF 缓存管理 =================
+
+    @staticmethod
+    def _is_doc_alive(doc) -> bool:
+        """探测 UNO doc 是否仍可用；UNO 无 isDisposed，用轻量属性试探。"""
+        try:
+            doc.getPropertyValue("IsModified")
+            return True
+        except Exception:
+            return False
+
+    def get_cached_doc(self,file_path: str):
+        return self._doc_cache.get(file_path)
+
+    def remove_cached_doc(self,file_path: str):
+        return self._doc_cache.remove(file_path)
+
+    def get_cached_pdf(self,file_path: str):
+        return self._pdf_cache.get(file_path)
+
+    def remove_cached_pdf(self,file_path: str):
+        return self._pdf_cache.remove(file_path)
+
+    def forget(self, file_path: str):
+        """彻底忘记一个文件：doc / PDF 缓存、暂缓队列、打印设置指纹。
+        文件从列表里删除时**必须**调用，否则这个 doc 会一直常驻到进程退出
+        """
+        # 只等 300ms：forget() 由 UI 线程调用，长时间阻塞会卡界面。
+        # 拿不到锁就记账，等下次持锁时补做（_flush_pending_forget）。
+        if self.uno_lock.tryLock(300):
+            try:
+                self._forget_locked(file_path)
+            finally:
+                self.uno_lock.unlock()
+            return
+        # UNO 正忙：先记账，等下次拿到锁再释放，避免跨线程 close 文档
+        logger.warning(
+            f"UNO 忙，延后释放缓存: {os.path.basename(file_path)}"
+        )
+        self._pending_forget.add(file_path)
+
+    def _forget_locked(self, file_path: str):
+        """【必须持有 self.uno_lock】"""
+        doc = None
+        try:
+            doc = self.get_cached_doc(file_path)
+        except Exception:
+            doc = None
+        if doc is not None:
+            try:
+                ExcelLayoutEngine.forget_settings(doc)
+            except Exception:
+                pass
+        self._doc_cache.forget(file_path)
+        self._pdf_cache.forget(file_path)
+
+    def _flush_pending_forget(self):
+        """【必须持有 self.uno_lock】补做之前没拿到锁的 forget。"""
+        if not self._pending_forget:
+            return
+        for path in list(self._pending_forget):
+            self._pending_forget.discard(path)
+            try:
+                self._forget_locked(path)
+            except Exception:
+                pass
+
+    def load_doc_for_cache(self, file_path: str) -> bool:
+        """加载 Excel doc 并写入单槽缓存。
+        """
+        self._flush_pending_forget()
+        if self._doc_cache.get(file_path):
+            return True
+        t0 = time.perf_counter()
+        doc = self._load_document_safely(file_path, cache=False)
+        load_cost = time.perf_counter() - t0
+        if not doc: return False
+
+        keep = (
+            load_cost >= self.DOC_CACHE_MIN_LOAD_TIME
+            and doc.supportsService("com.sun.star.sheet.SpreadsheetDocument")
+            and self._doc_cache.put(file_path, doc, weight=load_cost)
+        )
+        if not keep:
+            self._dispose_doc(doc)
+        return keep
+
+    def pin_doc(self, file_path: str):
+        """把缓存里的 doc 标记为「正在使用」，禁止 LRU 淘汰它。
+        """
+        self._doc_cache.pin(file_path)
+
+    def unpin_doc(self, file_path: str):
+        """解除固定；若该 doc 此前被淘汰但暂缓释放，此时真正关闭。"""
+        self._doc_cache.unpin(file_path)
+
+    @staticmethod
+    def _dispose_pdf_file(pdf_path: str):
+        if pdf_path and os.path.exists(pdf_path):
+            os.unlink(pdf_path)
+
+    @staticmethod
+    def _dispose_doc(doc):
+        if doc is not None:
+            doc.close(True)
+
+    # ================= PDF 转换 & 通用方法 =================
+
+    def get_or_create_pdf(self, file_path: str) -> str:
+        """
+        获取文件的 raw PDF 路径（复用缓存，避免重复转换）。
+        - PDF 文件直接返回原路径；
+        - 其他文件先查 PDF 缓存，未命中则【用完即关】地加载 doc、
+          转换为 PDF、写入缓存，然后立即关闭 doc 释放 LO 内存。
+        """
+        # PDF 文件本身不需要转换
+        if file_path.lower().endswith('.pdf'):
+            return file_path
+
+        # 查缓存
+        cached = self._pdf_cache.get(file_path)
+        if cached:
+            return cached
+
+        # 未命中：加载 doc（不缓存，用完即关）→ 转换 → 缓存 → 立即关闭
+        doc = self._load_document_safely(file_path, cache=False)
+        if not doc:
+            logger.error(f"无法加载文档以生成 PDF: {file_path}")
+            return None
+
+        try:
+            pdf_path = self.export_doc_to_pdf(doc)
+            if pdf_path:
+                self._pdf_cache.put(file_path, pdf_path)
+            # 如果是 PPT，提取元数据并缓存
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext in SUPPORTED_EXTENSIONS.get("PPT"):
+                try:
+                    notes = PPTLayoutEngine(self)._extract_notes_paras(doc)
+                    outline = PPTLayoutEngine(self)._extract_outline(doc)
+                    ppt_metadata_cache.write(file_path, notes, outline)
+                    PPTLayoutEngine(self)._warmup_subset_cache(notes, outline)
+                    logger.debug(f"PPT 元数据已缓存: {os.path.basename(file_path)}")
+                except Exception as e:
+                    logger.warning(f"提取 PPT 元数据缓存失败: {e}")
+            return pdf_path
+        except Exception as e:
+            logger.error(f"生成 PDF 失败: {file_path}, 错误: {e}")
+            return None
+        finally:
+            # 关键：转换完成立即关闭 doc，LO 内存即时释放。
+            # 后续页数/预览/打印全部复用磁盘上的 PDF 缓存，不再需要 doc。
+            self._dispose_doc(doc)
 
     def build_print_options(self,params,file_path):
         props = [
-            pv("Wait", True),
-            pv("Silent", True),
-            pv('CopyCount', int(params.copies)),
-            pv('Collate', True),
-            pv("JobName", os.path.basename(file_path))
+            UnoProp(Name="Wait", Value=True),
+            UnoProp(Name="Silent", Value=True),
+            UnoProp(Name="CopyCount", Value=int(params.copies)),
+            UnoProp(Name="Collate", Value=True),
+            UnoProp(Name="JobName", Value=os.path.basename(file_path))
         ]
         # 页码范围
         if hasattr(params, 'page_range') and params.page_range:
-            props.append(pv("Pages", params.page_range))
+            props.append(UnoProp(Name="Pages", Value=params.page_range))
         # 双面
         if hasattr(params, 'duplex_mode'):
             mode_map = {DuplexMode.NONE: 0,DuplexMode.LONG_EDGE: 2, DuplexMode.SHORT_EDGE: 3}
-            props.append(pv("DuplexMode", mode_map.get(params.duplex_mode, 0)))
+            props.append(UnoProp(Name="DuplexMode", Value=mode_map.get(params.duplex_mode, 0)))
         return props
 
     def build_printer_properties(self, params):
         """构建 UNO 打印属性"""
         props = []
         if params.printer and params.printer not in ["默认", "自动", "Default"]:
-            props.append(pv('Name',params.printer))
+            props.append(UnoProp(Name='Name', Value=params.printer))
 
         # 获取基础尺寸数据
         paper_info = PaperSizeHelper.get_raw_data_by_display_name(params.paper_size)
 
         # 使用User 自定义格式
         # user_format_enum = uno.Enum("com.sun.star.view.PaperFormat", "USER")
-        # props.append(pv("PaperFormat", user_format_enum))
+        # props.append(UnoProp(Name="PaperFormat", Value=user_format_enum))
         # 设置方向
         # orient_val = 0
         # if params.orientation != PaperOrientations.AUTO:
         #     orient_val = 1 if params.orientation == PaperOrientations.LANDSCAPE else 0
         #     target_orient = uno.Enum(UNO_CONST['PAPER_ORIENTATION'], 'LANDSCAPE' if orient_val else 'PORTRAIT')
-        #     props.append(pv("PaperOrientation", target_orient))
-        
+        #     props.append(UnoProp(Name="PaperOrientation", Value=target_orient))
+
         # 设置纸张格式、大小， 自定义纸张格式
         target_paper_format = uno.Enum(UNO_CONST['PAPER_FORMAT'],paper_info['name'].upper())
-        props.append(pv("PaperFormat", target_paper_format))
+        props.append(UnoProp(Name="PaperFormat", Value=target_paper_format))
 
         # if orient_val == 1:  # Landscape
-        #     props.append(pv("PaperSize", UnoSize(int(paper_info['height'])*100, int(paper_info['width'])*100)))
+        #     props.append(UnoProp(Name="PaperSize", Value=UnoSize(int(paper_info['height'])*100, int(paper_info['width'])*100)))
         # else:  # Portrait
-        #     props.append(pv("PaperSize", UnoSize(int(paper_info['width'])*100, int(paper_info['height'])*100)))
+        #     props.append(UnoProp(Name="PaperSize", Value=UnoSize(int(paper_info['width'])*100, int(paper_info['height'])*100)))
 
         return tuple(props)
 
@@ -472,9 +607,6 @@ class UnoConnectorService(QObject):
             
         Returns:
             新生成的临时PDF文件的路径。
-            
-        Raises:
-            ValueError: 如果页码范围格式不正确或超出文档页数。
         """
         if not page_range:
             return input_pdf_path
@@ -496,80 +628,202 @@ class UnoConnectorService(QObject):
         doc.close()
 
         # 保存为临时文件
-        output_pdf_path = tempfile.mktemp(suffix=".pdf")
-        new_doc.save(output_pdf_path)
-        new_doc.close()
-        
+        fd, output_pdf_path = tempfile.mkstemp(suffix=".pdf")
+        os.close(fd)
+        try:
+            new_doc.save(output_pdf_path)
+        except Exception:
+            if os.path.exists(output_pdf_path):
+                try: os.unlink(output_pdf_path)
+                except Exception: pass
+            raise
+        finally:
+            new_doc.close()
         logger.info(f"已根据页码范围 '{page_range}' 生成临时PDF: {output_pdf_path}")
         return output_pdf_path
 
-    def get_page_count(self, file_path, sheet_index=-1):
+    def get_page_count(self, file_path, sheet_index=-1, params: PrintParams = None):
+        """
+        获取页数。核心策略：一次转换，处处复用。
+        - PDF: fitz 直接计数（毫秒级，零 UNO）
+        - OFD: 专用解析器
+        - Excel: 需要 sheet 名称 → 用完即关地加载 doc，转换+缓存 PDF 后立即关闭
+        - PPT/Word/其他: get_or_create_pdf（缓存命中则零加载，未命中转换一次即关闭）
+        后续预览/打印直接复用 PDF 缓存，不再加载原始文档。
+        """
         self.uno_lock.lock()
-        temp_pdf = None
-        path = None
         try:
+            self._flush_pending_forget()
             if not self.desktop and not self.connect_or_start():
                 return -1
+
+            lower = file_path.lower()
+
             # OFD 直接走专用解析器
-            if file_path.lower().endswith('.ofd'):
+            if lower.endswith('.ofd'):
                 return DocumentHelper.get_ofd_page_count(file_path)
-            
-            doc, path = self._load_document_safely(file_path, tuple(self.get_hidden_property()))
-            if not doc:
-                return 0
-            
-            try:
-                if doc.supportsService("com.sun.star.text.TextDocument"):
-                    cursor = doc.getCurrentController().getViewCursor()
-                    cursor.jumpToLastPage()
-                    return cursor.getPage()
-                if doc.supportsService("com.sun.star.drawing.DrawingDocument"):
-                    return doc.getDrawPages().getCount()
-                if doc.supportsService("com.sun.star.presentation.PresentationDocument"):
-                    return doc.getDrawPages().getCount()
-                elif doc.supportsService("com.sun.star.sheet.SpreadsheetDocument"):
-                    sheets = doc.getSheets()
-                    sheet_names = list(sheets.getElementNames())
-                    temp_pdf = self.export_doc_to_pdf(doc)
-                    f_doc = fitz.open(temp_pdf)
-                    page_count = f_doc.page_count
+
+            # PDF 文件直接用 PyMuPDF 计数
+            if lower.endswith('.pdf'):
+                f_doc = fitz.open(file_path)
+                try:
+                    return f_doc.page_count
+                finally:
                     f_doc.close()
-                    return (page_count, sheet_names)
+
+            # Excel：需要 sheet 名称列表，若指定了 sheet_index，则只统计该 Sheet 的页数
+            excel_exts = tuple(SUPPORTED_EXTENSIONS.get("Excel", []))
+            if excel_exts and lower.endswith(excel_exts):
+                return self._get_excel_page_count(file_path, sheet_index, params)
+            # PPT/Word/其他：一次转换（缓存），页数从 PDF 用 fitz 读取
+            pdf_path = self.get_or_create_pdf(file_path)
+            if not pdf_path:
+                return 0
+            f_doc = fitz.open(pdf_path)
+            try:
+                return f_doc.page_count
             finally:
-                # 确保 doc 总是被关闭
-                if doc:
-                    try:doc.close(True)
-                    except Exception:
-                        pass
-                # 清理创建的临时副本
-                if path and os.path.exists(path):
-                    try:
-                        os.unlink(path)
-                    except Exception:pass
-            return 0
+                f_doc.close()
         except Exception as e:
-            # 记录异常信息，便于调试
             logger.error(f"获取页数失败: {file_path}, 错误: {e}", exc_info=True)
             return -1
         finally:
-            # 清理创建的临时PDF
-            if temp_pdf and os.path.exists(temp_pdf):
-                try:
-                    os.unlink(temp_pdf)
-                except Exception:pass
             self.uno_lock.unlock()
 
+    def _get_excel_page_count(self, file_path, sheet_index=-1, params: PrintParams = None):
+        """Excel 页数统计。
+
+        - sheet_index < 0：统计整个工作簿
+        - sheet_index >= 0：只统计指定 Sheet 的页数
+        """
+        if sheet_index is not None and sheet_index >= 0:
+            result = self._count_excel_sheet_by_crop(file_path, sheet_index, params)
+            if result is not None:
+                return result
+
+        return self._count_excel_whole_workbook(file_path, params)
+
+    # ---------- 单 Sheet：zip 级裁剪后计数 ----------
+
+    def _count_excel_sheet_by_crop(self, file_path, sheet_index, params: PrintParams = None):
+        """裁剪成单 Sheet 文件后数页；不可用时返回 None（调用方回退整本路径）。
+
+        Returns:
+            (page_count, sheet_names)；不可用返回 None
+        """
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext not in (".xlsx", ".xlsm"):
+            return None
+
+        try:
+            from services.excel_sheet_crop import crop_to_single_sheet, list_sheets
+        except Exception as e:
+            logger.debug(f"[页数统计] 裁剪模块不可用: {e}")
+            return None
+
+        try:
+            sheets = list_sheets(file_path)
+        except Exception as e:
+            logger.debug(f"[页数统计] 读取 Sheet 列表失败: {e}")
+            return None
+        if not sheets:
+            return None
+
+        # zip 层就能拿到完整 Sheet 名字，不必加载整本
+        sheet_names = [s.name for s in sheets]
+
+        if sheet_index >= len(sheets):
+            logger.warning(
+                f"sheet_index {sheet_index} 超出范围（共 {len(sheets)} 个）")
+            sheet_index = len(sheets) - 1
+
+        cropped_path = crop_to_single_sheet(file_path, sheet_index)
+        if not cropped_path:
+            return None
+
+        doc = None
+        try:
+            url = uno.systemPathToFileUrl(os.path.abspath(cropped_path))
+            props = (UnoProp(Name="Hidden", Value=True),)
+            doc = self.desktop.loadComponentFromURL(url, "_blank", 0, props)
+            if doc is None:
+                return None
+
+            target = doc.getSheets().getByIndex(0)
+            if params is not None:
+                ExcelLayoutEngine(self).configure_excel_print_settings(
+                    doc, params, target_sheet=target
+                )
+
+            xr = doc.queryInterface(uno.getTypeByName("com.sun.star.view.XRenderable"))
+            page_count = int(xr.getRendererCount(target, ()))
+            return (page_count, sheet_names)
+        except Exception as e:
+            logger.debug(f"[页数统计] 裁剪路径失败，回退整本: {e}")
+            return None
+        finally:
+            if doc is not None:
+                doc.close(True)
+            if cropped_path and os.path.exists(cropped_path):
+                os.unlink(cropped_path)
+
+    # ---------- 整本：保留 doc 于缓存，供预览复用 ----------
+
+    def _count_excel_whole_workbook(self, file_path, params: PrintParams = None):
+        """统计整个工作簿的页数，并把 doc 留在单槽缓存里。"""
+        doc = self.get_cached_doc(file_path)
+        owned = False  # 标记是否临时加载（临时加载的用完要关闭）
+        
+        if doc is None:
+            # 尝试放入缓存
+            if self.load_doc_for_cache(file_path):
+                doc = self.get_cached_doc(file_path)
+            else:
+                # 缓存拒绝，降级为临时加载
+                doc = self._load_document_safely(file_path, cache=False)
+                owned = True
+                
+        if doc is None:
+            logger.error(f"Excel 加载失败，无法统计页数: {file_path}")
+            return (0, [])
+
+        try:
+            sheet_names = list(doc.getSheets().getElementNames())
+            # 用与预览/打印相同的统一参数配置页面样式（含 is_landscape）
+            if params is not None:
+                ExcelLayoutEngine(self).configure_excel_print_settings(doc, params)
+                
+            # ---- 用 getRendererCount 直接数页（毫秒级）----
+            t2 = time.perf_counter()
+            page_count = 0
+            xr = doc.queryInterface(uno.getTypeByName("com.sun.star.view.XRenderable"))
+            if xr is not None:
+                page_count = int(xr.getRendererCount(doc, ()))
+                
+            # 把数页耗时追加为缓存权重
+            if not owned:
+                count_cost = time.perf_counter() - t2
+                if count_cost > 0.1: # 耗时大于 0.1s 才值得追加，避免微小波动
+                    self._doc_cache.update_weight(file_path, count_cost)
+                    
+            return (page_count, sheet_names)
+            
+        finally:
+            # 如果是临时加载的（未能进缓存），必须用完即关释放内存
+            if owned:
+                self._dispose_doc(doc)
+        
     def get_readonly_property(self):
         props = []
         hid_props = self.get_hidden_property()
         props.append(hid_props[0])
 
         # ReadOnly
-        props.append(pv('ReadOnly',True))
+        props.append(UnoProp(Name='ReadOnly', Value=True))
         return props
 
     def get_hidden_property(self):
-        return [pv('Hidden', True)]
+        return [UnoProp(Name='Hidden', Value=True)]
 
     def transform_pdf(
         self,
@@ -580,40 +834,64 @@ class UnoConnectorService(QObject):
         scale_to_fit: bool = False,
         keep_aspect_ratio: bool = True,
         show_border: bool = False,
-        margin: float = 2.0
+        margin: float = 2.0,
+        dpi: int = 300
     ) -> str:
         """
-        通用的 PDF 页面变换函数。
-        
-        Args:
-            input_pdf: 输入 PDF 路径。
-            target_width_mm: 目标纸张宽度（毫米）。
-            target_height_mm: 目标纸张高度（毫米）。
-            rotate_angle: 旋转角度。
-            scale_to_fit: 是否将内容缩放到适应目标纸张。
-            keep_aspect_ratio: 缩放时是否保持宽高比。
-            show_border:控制是否显示边框的参数
-        Returns:
-            输出 PDF 的临时文件路径。
+        智能选择矢量或栅格化布局：
+        - 若页面无旋转且 CropBox == MediaBox，使用矢量方案
+        - 否则使用栅格化方案
         """
-        factor = 72 / 25.4  # mm to pt
+        # 检测页面是否包含变换
+        src_doc = fitz.open(input_pdf)
+        need_raster = False
+        for page in src_doc:
+            if page.rotation != 0:
+                need_raster = True
+                break
+            if page.cropbox != page.mediabox:
+                need_raster = True
+                break
+        src_doc.close()
 
-        # --- 1. 确定目标纸张尺寸（始终为纵向） ---
-        target_w_pt = min(target_width_mm, target_height_mm) * factor
-        target_h_pt = max(target_width_mm, target_height_mm) * factor
+        if need_raster:
+            return self._transform_pdf_raster(
+                input_pdf, target_width_mm, target_height_mm,
+                rotate_angle, scale_to_fit, keep_aspect_ratio,
+                show_border, margin, dpi
+            )
+        else:
+            return self._transform_pdf_vector(
+                input_pdf, target_width_mm, target_height_mm,
+                rotate_angle, scale_to_fit, keep_aspect_ratio,
+                show_border, margin
+            )
 
-        logger.info(f"目标纸张尺寸（纵向）: {target_w_pt:.2f} x {target_h_pt:.2f} pts")
-        logger.info(f"变换参数: rotate={rotate_angle}°, scale_to_fit={scale_to_fit}")
+    def _transform_pdf_vector(
+        self,
+        input_pdf: str,
+        target_width_mm: float,
+        target_height_mm: float,
+        rotate_angle: int,
+        scale_to_fit: bool,
+        keep_aspect_ratio: bool,
+        show_border: bool,
+        margin: float
+    ) -> str:
+        """矢量布局方案（仅适用于无页面级变换的 PDF）"""
+        factor = 72 / 25.4
+        target_w_pt = target_width_mm * factor
+        target_h_pt = target_height_mm * factor
 
         src_doc = fitz.open(input_pdf)
         dst_doc = fitz.open()
 
         for i in range(len(src_doc)):
             src_page = src_doc[i]
-            src_rect = src_page.rect
-            src_w, src_h = src_rect.width, src_rect.height
+            src_w = src_page.rect.width
+            src_h = src_page.rect.height
 
-            # --- 2. 计算变换后的内容逻辑尺寸 ---
+            # 根据 rotate_angle 计算逻辑尺寸
             if rotate_angle % 180 == 0:
                 logical_w, logical_h = src_w, src_h
             else:
@@ -623,49 +901,134 @@ class UnoConnectorService(QObject):
                 logical_w -= 2*margin
                 logical_h -= 2*margin
 
-            # --- 3. 计算最终的目标矩形 (target_rect) ---
+            # 计算目标矩形
             if scale_to_fit:
-                # 需要缩放
                 if keep_aspect_ratio:
-                    scale_x = target_w_pt / logical_w
-                    scale_y = target_h_pt / logical_h
-                    scale = min(scale_x, scale_y)
+                    scale = min(target_w_pt / logical_w, target_h_pt / logical_h)
                     content_w = logical_w * scale
                     content_h = logical_h * scale
                 else:
-                    # 拉伸以完全填充
                     content_w = target_w_pt
                     content_h = target_h_pt
             else:
-                # 不缩放，使用原始逻辑尺寸
                 content_w = logical_w
                 content_h = logical_h
 
-            # 居中计算
             x = (target_w_pt - content_w) / 2
             y = (target_h_pt - content_h) / 2
             target_rect = fitz.Rect(x, y, x + content_w, y + content_h)
 
-            # --- 4. 创建新页面并绘制 ---
             new_page = dst_doc.new_page(width=target_w_pt, height=target_h_pt)
+            # 源页面无旋转和裁剪偏移，使用 rect 作为 clip 并叠加额外旋转
             new_page.show_pdf_page(
                 target_rect,
                 src_doc,
                 i,
-                clip=src_rect,
-                rotate=rotate_angle
+                rotate=rotate_angle,
+                clip=src_page.rect
             )
+
             if show_border:
-                # 绘制边框
-                border_rect = fitz.Rect(target_rect.x0 - margin, target_rect.y0 - margin, target_rect.x1 + margin, target_rect.y1 + margin)
+                border_rect = fitz.Rect(
+                    target_rect.x0 - margin, target_rect.y0 - margin,
+                    target_rect.x1 + margin, target_rect.y1 + margin
+                )
                 self._draw_content_border(new_page, border_rect)
 
         src_doc.close()
-        out_pdf = tempfile.mktemp(suffix=".pdf")
-        dst_doc.save(out_pdf, garbage=3, deflate=True)
-        dst_doc.close()
+        fd, output_pdf_path = tempfile.mkstemp(suffix=".pdf")
+        os.close(fd)
+        try:
+            dst_doc.save(output_pdf_path)
+        except Exception:
+            if os.path.exists(output_pdf_path):
+                try: os.unlink(output_pdf_path)
+                except Exception: pass
+            raise
+        finally:
+            dst_doc.close()
+        return output_pdf_path
 
-        return out_pdf
+    def _transform_pdf_raster(
+        self,
+        input_pdf: str,
+        target_width_mm: float,
+        target_height_mm: float,
+        rotate_angle: int,
+        scale_to_fit: bool,
+        keep_aspect_ratio: bool,
+        show_border: bool,
+        margin: float,
+        dpi: int
+    ) -> str:
+        """栅格化布局方案（处理包含变换的 PDF）"""
+        factor = 72 / 25.4
+        target_w_pt = target_width_mm * factor
+        target_h_pt = target_height_mm * factor
+
+        src_doc = fitz.open(input_pdf)
+        dst_doc = fitz.open()
+
+        for i in range(len(src_doc)):
+            src_page = src_doc[i]
+
+            # 获取视觉尺寸（已包含所有变换）
+            visual_w = src_page.rect.width
+            visual_h = src_page.rect.height
+
+            # 渲染为图像
+            pix = src_page.get_pixmap(dpi=dpi)
+            img_data = pix.tobytes("png")
+
+            # 计算逻辑尺寸（考虑额外旋转）
+            if show_border:
+                visual_w -= 2 * margin
+                visual_h -= 2 * margin
+
+            if rotate_angle % 180 != 0:
+                logical_w, logical_h = visual_h, visual_w
+            else:
+                logical_w, logical_h = visual_w, visual_h
+
+            if scale_to_fit:
+                if keep_aspect_ratio:
+                    scale = min(target_w_pt / logical_w, target_h_pt / logical_h)
+                    content_w = logical_w * scale
+                    content_h = logical_h * scale
+                else:
+                    content_w = target_w_pt
+                    content_h = target_h_pt
+            else:
+                content_w = logical_w
+                content_h = logical_h
+
+            x = (target_w_pt - content_w) / 2
+            y = (target_h_pt - content_h) / 2
+            target_rect = fitz.Rect(x, y, x + content_w, y + content_h)
+
+            new_page = dst_doc.new_page(width=target_w_pt, height=target_h_pt)
+            new_page.insert_image(target_rect, stream=img_data, rotate=rotate_angle)
+
+            if show_border:
+                border_rect = fitz.Rect(
+                    target_rect.x0 - margin, target_rect.y0 - margin,
+                    target_rect.x1 + margin, target_rect.y1 + margin
+                )
+                self._draw_content_border(new_page, border_rect)
+
+        src_doc.close()
+        fd, output_pdf_path = tempfile.mkstemp(suffix=".pdf")
+        os.close(fd)
+        try:
+            dst_doc.save(output_pdf_path)
+        except Exception:
+            if os.path.exists(output_pdf_path):
+                try: os.unlink(output_pdf_path)
+                except Exception: pass
+            raise
+        finally:
+            dst_doc.close()
+        return output_pdf_path
 
     def _draw_content_border(self, page, rect, width=0.5):
         """
@@ -761,42 +1124,16 @@ class UnoConnectorService(QObject):
             filter_name = "impress_pdf_Export"
         elif doc.supportsService("com.sun.star.drawing.DrawingDocument"):
             filter_name = "draw_pdf_Export"
-        tmp_file = tempfile.NamedTemporaryFile(suffix=".pdf",delete=False)
+        tmp_file = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False,
+                                               dir=UNO_CONST["PDF_CACHE_DIR"])
         tmp_path = tmp_file.name
         tmp_file.close()
         # 执行导出
         out_url = uno.systemPathToFileUrl(os.path.abspath(tmp_path))
-        export_props = (pv("FilterName", filter_name),)
+        export_props = (UnoProp(Name="FilterName", Value=filter_name),)
         doc.storeToURL(out_url, export_props)
     
         return tmp_path
-
-    def get_cached_pdf_by_path(self,input_path: str):
-        cached_pdf = None
-        with self._cache_lock:
-            if input_path in self._pdf_cache:
-                cached_pdf = self._pdf_cache[input_path]
-                if not os.path.exists(cached_pdf):
-                    del self._pdf_cache[input_path]
-                    cached_pdf = None
-                else:
-                    return cached_pdf
-        if not cached_pdf:
-            doc, temp_file_path = self._load_document_safely(input_path)
-            if not doc: return None
-            try:
-                tmp_pdf = self.export_doc_to_pdf(doc)
-                # 将生成的PDF加入缓存
-                with self._cache_lock:
-                    self._pdf_cache[input_path] = tmp_pdf
-                return tmp_pdf
-            finally:
-                # 关闭并清理原始文档的临时副本
-                try: doc.close(True)
-                except: pass
-                if temp_file_path and os.path.exists(temp_file_path):
-                    try: os.unlink(temp_file_path)
-                    except: pass
 
     # ================= 4. 清理 =================
 
@@ -813,18 +1150,13 @@ class UnoConnectorService(QObject):
                 self.process.kill()
             finally:
                 self.process = None
-
-        # 清理缓存的临时 PDF 文件
-        with self._cache_lock:
-            for pdf_path in self._pdf_cache.values():
-                if os.path.exists(pdf_path):
-                    try:
-                        os.unlink(pdf_path)
-                        logger.debug(f"清理缓存文件: {pdf_path}")
-                    except Exception as e:
-                        logger.error(f"清理缓存文件失败 {pdf_path}: {e}")
+        # 清理 doc/PDF 缓存
+        try:
+            self._doc_cache.clear()
             self._pdf_cache.clear()
-        
+        except Exception:
+            pass
+
         # 清理临时目录
         if self.temp_profile_dir and os.path.exists(self.temp_profile_dir):
             try:

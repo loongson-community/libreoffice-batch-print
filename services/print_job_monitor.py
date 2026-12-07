@@ -3,21 +3,25 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import threading
-import uno
+from utils.lo_env import uno
 from enum import Enum
 from utils.i18n import _
 from log.logger import get_logger
 logger = get_logger("PrintJobMonitor")
 
-# 硬编码 PrintableState 的值
-PRINTABLE_STATE = {
-    "JOB_STARTED":          uno.Enum("com.sun.star.view.PrintableState", "JOB_STARTED"),
-    "JOB_COMPLETED":        uno.Enum("com.sun.star.view.PrintableState", "JOB_COMPLETED"),
-    "JOB_SPOOLED":          uno.Enum("com.sun.star.view.PrintableState", "JOB_SPOOLED"),
-    "JOB_ABORTED":          uno.Enum("com.sun.star.view.PrintableState", "JOB_ABORTED"),
-    "JOB_FAILED":           uno.Enum("com.sun.star.view.PrintableState", "JOB_FAILED"),
-    "JOB_SPOOLING_FAILED":  uno.Enum("com.sun.star.view.PrintableState", "JOB_SPOOLING_FAILED")
-}
+class _PrintableStateDict:
+    """惰性构造 PrintableState 枚举，避免模块导入时即加载 UNO 运行时。"""
+
+    def __init__(self):
+        self._cache = {}
+
+    def __getitem__(self, name):
+        if name not in self._cache:
+            self._cache[name] = uno.Enum("com.sun.star.view.PrintableState", name)
+        return self._cache[name]
+
+
+PRINTABLE_STATE = _PrintableStateDict()
 class PrintStatus(Enum):
     WAITING = "waiting"
     SUBMITTED = "submitted"

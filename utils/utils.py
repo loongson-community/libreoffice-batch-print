@@ -5,6 +5,8 @@
 # utils.py
 import os
 import sys
+import hashlib
+from typing import Optional
 
 def get_port(env_name: str, default: int) -> int:
     """
@@ -22,23 +24,19 @@ def get_port(env_name: str, default: int) -> int:
         print(f"环境变量 {env_name}={val} 无效，使用默认端口 {default}", file=sys.stderr)
         return default
 
-def get_executable_path() -> str:
-    """
-    确定可执行文件路径。
-    """
-    env_path = os.environ.get("LBP_LO_EXECUTABLE")
-    if env_path and os.path.exists(env_path):
-        return env_path
-    
-    # 常见安装路径
-    common_paths = [
-        "/usr/lib/libreoffice/program/soffice",
-        "/opt/loongoffice/program/soffice",
-        "/usr/bin/soffice",
-    ]
-    for path in common_paths:
+def get_file_hash(file_path: str, algorithm='md5', chunk_size=8192) -> str:
+    """计算文件哈希值（默认 MD5）"""
+    hash_func = hashlib.new(algorithm)
+    with open(file_path, 'rb') as f:
+        while chunk := f.read(chunk_size):
+            hash_func.update(chunk)
+    return hash_func.hexdigest()
+
+def _safe_unlink(path: Optional[str]):
+    if not path:
+        return
+    try:
         if os.path.exists(path):
-            return path
-    
-    # 若都找不到，回退到默认
-    return common_paths[0]
+            os.unlink(path)
+    except Exception:
+        pass

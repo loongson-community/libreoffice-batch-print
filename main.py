@@ -6,8 +6,8 @@ import sys
 import os
 import resources_rc
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import Qt, QLocale
-from PySide6.QtGui import QIcon,QImage,QPixmap
+from PySide6.QtCore import QLocale
+from PySide6.QtGui import QIcon, QPixmap
 from utils.i18n import translator
 
 # 确保能导入本地模块
@@ -60,38 +60,34 @@ def main():
         if f not in {'%F', '%f', '%U', '%u'} and os.path.isfile(f)
     ] 
 
-    # 如果有文件参数，尝试发送给已运行的实例
-    if initial_files:
-        app_logger.info(f"initial_files:{initial_files}")
-        if lo_service.send_files_to_instance(initial_files):
-            app_logger.info("✅ Files sent to running instance, exiting.")
-            sys.exit(0)
-
     # 启动 IPC 服务
     if not lo_service.start_ipc_server():
-        app_logger.warning("⚠️ Warning: IPC service startup failed, may already have instance.")
+        if initial_files:
+            app_logger.info(f"initial_files:{initial_files}")
+            if lo_service.send_files_to_instance(initial_files):
+                app_logger.info("✅ Files sent to running instance, exiting.")
         sys.exit(0)
-
-     # 创建主窗口
-    window = MainWindow()
-    
-    # 连接信号：当收到外部文件时，添加到列表
-    lo_service.files_received.connect(window.add_files_from_external)
-    
-    # 如果有初始文件，直接添加
-    if initial_files:
-        window.add_files_from_external(initial_files)
+    else:
+        # 创建主窗口
+        window = MainWindow()
         
-    window.show()
-    
-    # 注册退出清理
-    import atexit
-    def on_exit():
-        lo_service.shutdown()
-    atexit.register(on_exit)
-    exit_code = app.exec()
-    app_logger.info(f"Application exit, exit_code: {exit_code}")
-    sys.exit(exit_code)
+        # 连接信号：当收到外部文件时，添加到列表
+        lo_service.files_received.connect(window.add_files_from_external)
+        
+        # 如果有初始文件，直接添加
+        if initial_files:
+            window.add_files_from_external(initial_files)
+            
+        window.show()
+        
+        # 注册退出清理
+        import atexit
+        def on_exit():
+            lo_service.shutdown()
+        atexit.register(on_exit)
+        exit_code = app.exec()
+        app_logger.info(f"Application exit, exit_code: {exit_code}")
+        sys.exit(exit_code)
 
 if __name__ == "__main__":
     main()
