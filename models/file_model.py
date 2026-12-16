@@ -223,7 +223,7 @@ class PrintParams:
     can_set_duplex:bool = False
     page_range: str = "" # 例如 "1-5"
     layout_mode: LayoutMode = LayoutMode.PAGE_SCALE
-    scaling_mode: ScalingMode = ScalingMode.ACTUAL_SIZE  # 默认
+    scaling_mode: ScalingMode = ScalingMode.FIT_TO_PRINTABLE  # 默认
     # 多页打印/小册子
     n_up_layout: NUpLayout = field(default_factory=NUpLayout)
     booklet: BookletSettings = field(default_factory=BookletSettings)

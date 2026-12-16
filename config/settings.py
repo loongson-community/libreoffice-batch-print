@@ -136,7 +136,8 @@ EXTENSION_TO_MIME_MAP = {
     '.ppt': ['application/vnd.ms-powerpoint'],
     '.pptx': ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
     '.odp': ['application/vnd.oasis.opendocument.presentation'],
-    '.dps': ['application/x-wps-office-dps','application/vnd.kingsoft.presentation','application/wps-office.dps',"application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+    '.dps': ['application/x-wps-office-dps','application/vnd.kingsoft.presentation','application/wps-office.dps',
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",'application/vnd.ms-powerpoint', ],
     '.xls': ['application/vnd.ms-excel'],
     '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
     '.ods': ['application/vnd.oasis.opendocument.spreadsheet']
